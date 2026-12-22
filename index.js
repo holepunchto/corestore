@@ -249,6 +249,7 @@ class Corestore extends ReadyResource {
         })
     this.streamTracker = this.root ? this.root.streamTracker : new StreamTracker()
     this.cores = this.root ? this.root.cores : new CoreTracker()
+    this._purging = this.root ? this.root._purging : new Set()
     this.sessions = new SessionTracker()
     this.corestores = this.root ? this.root.corestores : new Set()
     this.readOnly = opts.writable === false || !!opts.readOnly
@@ -416,9 +417,15 @@ class Corestore extends ReadyResource {
       return null
     }
 
-    this.cores.resume(toHex(discoveryKey))
-    await session.purge()
-    this.cores._gc(core)
+    const id = toHex(discoveryKey)
+    this._purging.add(id)
+    try {
+      this.cores.resume(id)
+      await session.purge()
+      this.cores._gc(core)
+    } finally {
+      this._purging.delete(id)
+    }
 
     return discoveryKey
   }
@@ -486,18 +493,29 @@ class Corestore extends ReadyResource {
 
   async _attachMaybe(muxer, discoveryKey) {
     if (this.opened === false) await this.ready()
+    const id = toHex(discoveryKey)
     if (
-      !this.cores.opened(toHex(discoveryKey)) &&
+      !this.cores.opened(id) &&
       !(await this.storage.hasCore(discoveryKey, { ifMigrated: true }))
     ) {
       return
     }
-    if (this.closing) return
+    // opening a core being purged would read the storage it is removing
+    if (this.closing || this._purging.has(id)) return
 
     const core = this._openCore(discoveryKey, { createIfMissing: false })
 
     if (!core) return
-    if (!core.opened) await core.ready()
+    if (!core.opened) {
+      try {
+        await core.ready()
+      } catch (err) {
+        if (err.code !== 'STORAGE_EMPTY') throw err
+        this.cores._gc(core)
+        return
+      }
+      if (this._purging.has(id)) return
+    }
 
     if (!core.replicator.attached(muxer)) {
       core.replicator.attachTo(muxer)
