@@ -173,3 +173,46 @@ test('purge - a purged name is minted fresh on the next open', async function (t
   t.absent(b4a.equals(core.key, oldKey), 'the key changed with the manifest version')
   await core.close()
 })
+
+test('purge - a peer asking for a core while it is purged does not open it again', async function (t) {
+  const store = await create(t)
+  const other = await create(t)
+
+  const core = store.get({ name: 'a' })
+  await core.append('a0')
+  const discoveryKey = core.discoveryKey
+  await core.close()
+
+  const stream = store.replicate(true)
+  stream.pipe(other.replicate(false)).pipe(stream)
+  t.teardown(() => stream.destroy())
+
+  const id = b4a.toString(discoveryKey, 'hex')
+  const purging = store.purge([{ discoveryKey }], { force: true })
+  for (let i = 0; i < 1000 && !store.cores.map.get(id)?.closing; i++) {
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  t.ok(store.cores.map.get(id)?.closing, 'asked while the purge closes it')
+
+  await t.execution(store._attachMaybe(stream.noiseStream.userData, discoveryKey))
+  await purging
+
+  t.is(await store.storage.hasCore(discoveryKey), false, 'purged')
+  t.is(store.cores.get(discoveryKey), null, 'not open again')
+  t.absent(stream.destroyed, 'the connection lives')
+})
+
+test('purge - a core gone between its check and its open is not attached', async function (t) {
+  const store = await create(t)
+  const other = await create(t)
+
+  const stream = store.replicate(true)
+  stream.pipe(other.replicate(false)).pipe(stream)
+  t.teardown(() => stream.destroy())
+
+  const gone = crypto.randomBytes(32)
+  store.storage.hasCore = () => Promise.resolve(true)
+
+  await t.execution(store._attachMaybe(stream.noiseStream.userData, gone))
+  t.is(store.cores.get(gone), null, 'no core is kept for it')
+})
