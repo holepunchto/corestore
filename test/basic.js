@@ -876,31 +876,47 @@ test('core that pairs while waiting for gc is not closed', async function (t) {
   await core.append('a')
 
   replicate(a, b, t)
-  await new Promise((resolve) => setTimeout(resolve, 200))
+  await idle(core)
   await core.close()
 
   const clone = b.get({ key: core.key })
   await clone.get(0)
 
-  await new Promise((resolve) => setTimeout(resolve, 8000))
-  t.is(clone.peers.length, 1)
+  gc(a)
+  t.ok(a.cores.get(core.discoveryKey), 'open while a peer uses it')
+
+  await b.close()
+  await idle(core)
+
+  gc(a)
+  t.absent(a.cores.get(core.discoveryKey), 'closed once the peer is gone')
 })
 
-test('core that gets a session while waiting for gc stays in the store', async function (t) {
+test('core handed to a waiting exclusive session is not closed', async function (t) {
   const store = await create(t)
 
-  const core = store.get({ name: 'core' })
-  await core.append('a')
+  const a = store.get({ name: 'core', exclusive: true })
+  await a.ready()
 
-  const weak = store.get({ key: core.key, weak: true })
-  await weak.ready()
-  await core.close()
+  const b = store.get({ key: a.key, exclusive: true })
+  await a.close()
+  await b.ready()
 
-  const session = weak.session({ weak: false })
-  await session.ready()
+  gc(store)
+  t.ok(store.cores.get(b.discoveryKey), 'open while the session is open')
 
-  await new Promise((resolve) => setTimeout(resolve, 8000))
-  const again = store.get({ key: core.key })
-  await again.ready()
-  t.is(again.core, session.core)
+  await b.close()
+
+  gc(store)
+  t.absent(store.cores.get(b.discoveryKey), 'closed once the session is closed')
 })
+
+// all strikes at once instead of waiting for the interval
+function gc(store) {
+  for (let i = 0; i < 4; i++) store.cores._gcCycle()
+}
+
+// no peer left and none being opened
+async function idle(core) {
+  while (!core.core.replicator.idle()) await new Promise((resolve) => setTimeout(resolve, 10))
+}
