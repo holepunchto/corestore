@@ -192,6 +192,26 @@ test('set active: false / passive corestore', async function (t) {
   t.is(b.replicator._attached.size, 1, 'peer open core causes it to attach')
 })
 
+test('passive corestore attaches a core to the peers that asked before it had it', async function (t) {
+  const passive = new Corestore(await t.tmp(), { active: false })
+  t.teardown(() => passive.close())
+
+  const other = await create(t)
+  const peer = await create(t)
+
+  replicate(passive, other, t)
+  replicate(passive, peer, t)
+
+  const a = peer.get({ key: crypto.randomBytes(32) })
+  await a.update({ wait: true })
+  t.is(a.peers.length, 0, 'passive store does not have it')
+
+  const b = passive.get({ key: a.key })
+  await b.update({ wait: true })
+  t.is(b.replicator._attached.size, 1, 'attached to one peer')
+  t.is(a.peers.length, 1, 'the one that asked')
+})
+
 test('session pre ready', async function (t) {
   const dir = await t.tmp()
   const store = new Corestore(dir)
