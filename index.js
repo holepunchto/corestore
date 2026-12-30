@@ -12,6 +12,7 @@ const GroupNotifyHandle = require('./lib/notify.js')
 
 const [NS] = crypto.namespace('corestore', 1)
 const DEFAULT_NAMESPACE = b4a.alloc(32) // This is meant to be 32 0-bytes
+const MAX_MISSING = 64 // per stream, oldest dropped first
 
 class StreamTracker {
   constructor() {
@@ -19,7 +20,8 @@ class StreamTracker {
   }
 
   add(stream, isExternal) {
-    const record = { index: 0, stream, isExternal }
+    // missing is what the remote asked a passive store for before we had it
+    const record = { index: 0, stream, isExternal, missing: new Set() }
     record.index = this.records.push(record) - 1
     return record
   }
@@ -30,9 +32,11 @@ class StreamTracker {
     this.records[(popped.index = record.index)] = popped
   }
 
-  attachAll(core) {
+  attachAll(core, { onlyMissing = false } = {}) {
+    const id = b4a.toString(core.discoveryKey, 'hex')
     for (let i = 0; i < this.records.length; i++) {
       const record = this.records[i]
+      if (onlyMissing && !record.missing.delete(id)) continue
       const muxer = record.stream.noiseStream.userData
       if (!core.replicator.attached(muxer)) core.replicator.attachTo(muxer)
     }
@@ -484,13 +488,19 @@ class Corestore extends ReadyResource {
     await this.storage.close()
   }
 
-  async _attachMaybe(muxer, discoveryKey) {
+  async _attachMaybe(muxer, discoveryKey, missing) {
     if (this.opened === false) await this.ready()
     if (
       !this.cores.opened(toHex(discoveryKey)) &&
       !(await this.storage.hasCore(discoveryKey, { ifMigrated: true }))
     ) {
-      return
+      if (this.active) return
+      // it might have opened while we looked it up
+      if (!this.cores.get(discoveryKey)?.opened) {
+        missing.add(b4a.toString(discoveryKey, 'hex'))
+        if (missing.size > MAX_MISSING) missing.delete(missing.values().next().value)
+        return
+      }
     }
     if (this.closing) return
 
@@ -521,7 +531,7 @@ class Corestore extends ReadyResource {
       ondiscoverykey: (discoveryKey) => {
         if (this.closing) return
         const muxer = stream.noiseStream.userData
-        return this._attachMaybe(muxer, discoveryKey)
+        return this._attachMaybe(muxer, discoveryKey, record.missing)
       }
     })
 
@@ -767,6 +777,8 @@ class Corestore extends ReadyResource {
       globalCache: opts.globalCache || this.globalCache || null,
       alias: opts.name ? { name: opts.name, namespace: this.ns } : null
     })
+
+    core.ready().then(() => this.streamTracker.attachAll(core, { onlyMissing: true }), noop)
 
     core.onidle = () => {
       this.cores.gc(core)
