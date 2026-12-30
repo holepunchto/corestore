@@ -867,3 +867,56 @@ test('get by key after core was opened by discovery key exposes the key sync', a
   t.alike(session.key, key, 'key is still correct after ready')
   t.is(session.length, 1)
 })
+
+test('core that pairs while waiting for gc is not closed', async function (t) {
+  const a = await create(t)
+  const b = await create(t)
+
+  const core = a.get({ name: 'core' })
+  await core.append('a')
+
+  replicate(a, b, t)
+  await idle(core)
+  await core.close()
+
+  const clone = b.get({ key: core.key })
+  await clone.get(0)
+
+  gc(a)
+  t.ok(a.cores.get(core.discoveryKey), 'open while a peer uses it')
+
+  await b.close()
+  await idle(core)
+
+  gc(a)
+  t.absent(a.cores.get(core.discoveryKey), 'closed once the peer is gone')
+})
+
+test('core handed to a waiting exclusive session is not closed', async function (t) {
+  const store = await create(t)
+
+  const a = store.get({ name: 'core', exclusive: true })
+  await a.ready()
+
+  const b = store.get({ key: a.key, exclusive: true })
+  await a.close()
+  await b.ready()
+
+  gc(store)
+  t.ok(store.cores.get(b.discoveryKey), 'open while the session is open')
+
+  await b.close()
+
+  gc(store)
+  t.absent(store.cores.get(b.discoveryKey), 'closed once the session is closed')
+})
+
+// all strikes at once instead of waiting for the interval
+function gc(store) {
+  for (let i = 0; i < 4; i++) store.cores._gcCycle()
+}
+
+// no peer left and none being opened
+async function idle(core) {
+  while (!core.core.replicator.idle()) await new Promise((resolve) => setTimeout(resolve, 10))
+}
